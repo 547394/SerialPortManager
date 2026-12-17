@@ -300,9 +300,7 @@ public class SerialPortManager {
 
             @Override
             public void onDataSend(byte[] bytes) {
-                if (debug) {
-                    Log.d("onDataSend", BytesUtil.toHexString(bytes));
-                }
+                logcat("onDataSend:" + BytesUtil.toHexString(bytes));
                 OnDataListener dataListener = onDataListener;
                 if (dataListener != null) {
                     dataListener.onDataSend(bytes);
@@ -790,9 +788,7 @@ public class SerialPortManager {
         cancelReceivedTimer();
         byte[] dest = new byte[length];
         System.arraycopy(buffer, 0, dest, 0, length);
-        if (debug) {
-            Log.d("output", BytesUtil.toHexString(dest));
-        }
+        logcat("output:" + BytesUtil.toHexString(dest));
         if (isCrcError(length)) {
             Log.e(TAG, debug ? "RECEIVED_CRC_ERROR :" + BytesUtil.toHexString(dest) : "RECEIVED_CRC_ERROR");
             notifyFailure(SerialPortError.RECEIVED_CRC_ERROR);
