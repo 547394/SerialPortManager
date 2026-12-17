@@ -3,6 +3,7 @@ package com.tim.serialportlib;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.File;
@@ -69,6 +70,7 @@ public class SerialPortManager {
     private volatile Runnable                      pendingTimeout;
     // 相邻两条命令的发送间隔(ms)
     private          int                           sendInterval    = 50;
+    private long nextSendAt;
     // 接收数据间隔, 当没有帧头帧尾时有效
     private          int                           receivedTimeout = 350;
     // 底层 sendBytes 只是把数据入队, 真正写串口在发送线程里, 且写失败不会回调 onDataSend.
@@ -306,14 +308,12 @@ public class SerialPortManager {
                 // 写入完成后重新开始计超时, 起点更准确.
                 // 必须确认这次回调属于当前命令: 发送线程可能在上一条命令结束、下一条已启动之后才回调,
                 // 直接按 command 字段挂计时器会把下一条命令的超时缩短成 receivedTimeout.
-                SerialPortCommand current = command;
-                if (current != null && current.getHexData() == bytes) {
-                    // 写出去的这一刻清一次缓冲区: 入队到真正写出去之间可能还有上一条命令的尾巴到达.
-                    // 用数组引用确认归属; 万一底层实现换了引用, 也只是少这一次清理, 不影响接收.
-                    synchronized (SerialPortManager.this) {
-                        bufferLength = 0;
+                synchronized (SerialPortManager.this) {
+                    SerialPortCommand current = command;
+                    // 接收线程可能已收到部分应答，此时保留数据及已启动的粘包计时器。
+                    if (current != null && current.getHexData() == bytes && pendingTimeout != null) {
+                        armReceivedTimer(current);
                     }
-                    armReceivedTimer(current);
                 }
             }
         });
@@ -363,13 +363,15 @@ public class SerialPortManager {
         Runnable timeout = new Runnable() {
             @Override
             public void run() {
-                // 命令已完成/已切换, 说明这是个迟到的超时, 直接丢弃, 不能影响当前命令
-                if (armed != command) {
-                    return;
+                synchronized (SerialPortManager.this) {
+                    // 已出队的旧计时器可能属于同一命令，必须同时核对任务身份。
+                    if (armed != command || pendingTimeout != this) {
+                        return;
+                    }
+                    Log.e(TAG, "RECEIVED_TIMEOUT for flag: " + armed.getFlag());
+                    notifyFailure(SerialPortError.RECEIVED_TIMEOUT, armed);
+                    clean();
                 }
-                Log.e(TAG, "RECEIVED_TIMEOUT for flag: " + armed.getFlag());
-                notifyFailure(SerialPortError.RECEIVED_TIMEOUT, armed);
-                clean();
             }
         };
         pendingTimeout = timeout;
@@ -507,12 +509,7 @@ public class SerialPortManager {
      * 这里会把剩余命令一次性按 {@link SerialPortError#ACHIEVE_ERROR} 回调掉。
      */
     private void triggerSendNext() {
-        boolean posted = mWorkHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                sendNext();
-            }
-        });
+        boolean posted = mWorkHandler.post(sendTask);
         if (!posted) {
             // 工作线程已结束(close 之后又调用发送). 不能静默丢命令, 否则调用方永远等不到回调
             Log.e(TAG, "工作线程已结束, 命令未发送");
@@ -525,6 +522,13 @@ public class SerialPortManager {
         }
     }
 
+    private final Runnable sendTask = new Runnable() {
+        @Override
+        public void run() {
+            sendNext();
+        }
+    };
+
     /**
      * 从队列取出一条命令并下发，由工作线程调用。
      * <p>
@@ -533,6 +537,12 @@ public class SerialPortManager {
      */
     synchronized private void sendNext() {
         if (onWorking) {
+            return;
+        }
+        // 包括 onComplete 中重新入队的命令，统一遵守发送间隔。
+        if (SystemClock.uptimeMillis() < nextSendAt) {
+            mWorkHandler.removeCallbacks(sendTask);
+            mWorkHandler.postAtTime(sendTask, nextSendAt);
             return;
         }
         synchronized (queueList) {
@@ -814,6 +824,9 @@ public class SerialPortManager {
         if (protocol != null && protocol.getDataLenIndex() > 0) {
             protocol.setDataLength(0);
         }
+        if (command != null) {
+            nextSendAt = SystemClock.uptimeMillis() + sendInterval;
+        }
         onWorking = false;
         command = null;
         boolean hasNext;
@@ -821,12 +834,7 @@ public class SerialPortManager {
             hasNext = !queueList.isEmpty();
         }
         if (hasNext) {
-            mWorkHandler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    triggerSendNext();
-                }
-            }, sendInterval);
+            triggerSendNext();
         }
     }
 
@@ -835,7 +843,7 @@ public class SerialPortManager {
      * <p>
      * 一般不需要手动调用，{@link #clean()} 与 {@link #close()} 内部已处理。
      */
-    public void cancelReceivedTimer() {
+    public synchronized void cancelReceivedTimer() {
         Runnable pending = pendingTimeout;
         pendingTimeout = null;
         if (mWorkHandler != null) {
@@ -908,9 +916,16 @@ public class SerialPortManager {
         }
 
         // 复位状态, close() 之后可以重新 open(), open() 里会重建工作线程
-        pendingTimeout = null;
-        onWorking = false;
-        command = null;
-        bufferLength = 0;
+        synchronized (this) {
+            pendingTimeout = null;
+            nextSendAt = 0;
+            onWorking = false;
+            command = null;
+            discardInput = true;
+            bufferLength = 0;
+            if (protocol != null && protocol.getDataLenIndex() > 0) {
+                protocol.setDataLength(0);
+            }
+        }
     }
 }
