@@ -89,7 +89,7 @@ public class SerialPortManager {
     // 不丢的话, 尾随干扰(尤其是下一次 read 才到的那些)会留在缓冲区里,
     // 把下一条命令的帧头挤歪, 表现为"偶发 CRC 错误/超时".
     private volatile boolean                       discardInput    = true;
-    private          boolean                       debug           = false;
+    private volatile boolean                       debug           = false;
     SerialPortHelper  serialPortHelper;
     // 跨线程读取, 用 volatile 保证超时任务的可见性
     volatile SerialPortCommand command;
@@ -300,7 +300,9 @@ public class SerialPortManager {
 
             @Override
             public void onDataSend(byte[] bytes) {
-                Log.d("onDataSend", BytesUtil.toHexString(bytes));
+                if (debug) {
+                    Log.d("onDataSend", BytesUtil.toHexString(bytes));
+                }
                 OnDataListener dataListener = onDataListener;
                 if (dataListener != null) {
                     dataListener.onDataSend(bytes);
@@ -788,9 +790,11 @@ public class SerialPortManager {
         cancelReceivedTimer();
         byte[] dest = new byte[length];
         System.arraycopy(buffer, 0, dest, 0, length);
-        Log.d("output", BytesUtil.toHexString(buffer, length));
+        if (debug) {
+            Log.d("output", BytesUtil.toHexString(dest));
+        }
         if (isCrcError(length)) {
-            Log.e(TAG, "RECEIVED_CRC_ERROR :" + BytesUtil.toHexString(dest));
+            Log.e(TAG, debug ? "RECEIVED_CRC_ERROR :" + BytesUtil.toHexString(dest) : "RECEIVED_CRC_ERROR");
             notifyFailure(SerialPortError.RECEIVED_CRC_ERROR);
         } else {
             // 局部变量读取, close() 会把监听器和 command 置空, 直接读字段可能在判空和调用之间变成空指针
